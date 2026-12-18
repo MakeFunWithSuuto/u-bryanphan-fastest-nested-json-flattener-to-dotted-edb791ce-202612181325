@@ -7,8 +7,17 @@ const fs = require('node:fs');
 const inDir = process.env.MAKEFUN_INPUT_DIR || '/input';
 const outDir = process.env.MAKEFUN_OUTPUT_DIR || '/output';
 const file = fs.readdirSync(inDir).find((f) => f.endsWith('.in'));
-const input = fs.readFileSync(inDir + '/' + file);
-const end = input.length;
+
+// The input goes into a buffer with room after it for the table, which most tables fit.
+const fd = fs.openSync(inDir + '/' + file, 'r');
+const end = fs.fstatSync(fd).size;
+let input = Buffer.allocUnsafe(3 * end + 65536);
+for (let got = 0; got < end; ) {
+  const n = fs.readSync(fd, input, got, end - got, got);
+  if (n <= 0) break;
+  got += n;
+}
+fs.closeSync(fd);
 const text = input.latin1Slice(0, end);
 
 // One run is too short for TurboFan to pay back: compiling the loops below took more CPU on its
@@ -56,7 +65,8 @@ function columnOf(node) {
 
 // Every row's non-empty cells, rows back to back: its column, a kind and a byte range [a, b).
 // RAW cells are the input's bytes; QUOTED ones the same in double quotes; ARRAY ones a compact
-// array, quoted at the end; TEXT ones are written from extra[a], CSV text made while reading.
+// array, quoted at the end; TEXT ones are written from extra[a], CSV text made while reading
+// (b - a is its length). cellBytes bounds what the cells take in the table.
 const RAW = 0;
 const QUOTED = 1;
 const ARRAY = 2;
@@ -67,6 +77,7 @@ const cellKind = new Uint8Array(maxCells);
 const cellA = new Int32Array(maxCells);
 const cellB = new Int32Array(maxCells);
 let nCells = 0;
+let cellBytes = 0;
 const extra = [];
 const rowEnd = [];
 
@@ -75,11 +86,13 @@ function cell(col, kind, a, b) {
   cellKind[nCells] = kind;
   cellA[nCells] = a;
   cellB[nCells++] = b;
+  cellBytes += b - a + 2;
 }
 
 function textCell(col, s) {
-  cell(col, TEXT, extra.length, s.length);
+  const i = extra.length;
   extra.push(s);
+  cell(col, TEXT, i, i + s.length);
 }
 
 const NON_ASCII = /[^\x00-\x7f]/;
@@ -207,6 +220,7 @@ function scan() {
           COMPACT_ARRAY.lastIndex = p;
           if (COMPACT_ARRAY.test(text)) {
             cell(col, ARRAY, p, COMPACT_ARRAY.lastIndex);
+            cellBytes += COMPACT_ARRAY.lastIndex - p; // each '"' may be doubled
             p = COMPACT_ARRAY.lastIndex;
           } else {
             textCell(col, arrayCsv(arrayText(p)));
@@ -268,11 +282,13 @@ for (let i = 0; i < ncols; i++) {
 // Room: a row is ncols - 1 commas and an LF besides its cells; a cell grows at most to twice its
 // bytes and two quotes.
 const headerText = header.join(',') + '\n';
-let extraLen = 0;
-for (let i = 0; i < extra.length; i++) extraLen += extra[i].length;
-const mem = Buffer.allocUnsafe(end + headerText.length + rowEnd.length * (ncols || 1) + 2 * end + extraLen + 2 * nCells);
-const u8 = new Uint8Array(mem.buffer, mem.byteOffset, mem.length);
-u8.set(input, 0);
+const tableEnd = end + headerText.length + rowEnd.length * (ncols || 1) + cellBytes;
+let mem = input;
+if (tableEnd > mem.length) {
+  mem = Buffer.allocUnsafe(tableEnd);
+  mem.set(input.subarray(0, end), 0);
+}
+const u8 = new Uint8Array(mem.buffer, mem.byteOffset, tableEnd);
 // Every byte of the table that no cell writes is a comma, so the whole room starts as commas and
 // a run of empty cells is a skip.
 u8.fill(44, end);
