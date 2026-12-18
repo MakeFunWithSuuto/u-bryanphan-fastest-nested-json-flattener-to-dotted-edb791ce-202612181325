@@ -338,56 +338,78 @@ function holds(c, a, b) {
   return i >= 0 && i < b;
 }
 
+// Writes cell c at o; returns the offset after it.
+function put(c, o) {
+  const a = cellA[c];
+  const b = cellB[c];
+  const kind = cellKind[c];
+  if (kind === RAW) {
+    u8.copyWithin(o, a, b);
+    return o + b - a;
+  }
+  if (kind === ESCAPED) return o + mem.utf8Write(decoded[a], o);
+  if (kind === TEXT) return o + mem.latin1Write(extra[a], o);
+  if (kind === QUOTED || !holds('"', a, b)) {
+    // A string with a comma, or an array without a '"': quoted only when it holds a ','.
+    const q = kind === QUOTED || holds(',', a, b);
+    if (q) u8[o++] = 34;
+    u8.copyWithin(o, a, b);
+    o += b - a;
+    if (q) u8[o++] = 34;
+    return o;
+  }
+  u8[o++] = 34;
+  o += mem.latin1Write(text.slice(a, b).replaceAll('"', '""'), o);
+  u8[o] = 34;
+  return o + 1;
+}
+
+// A row whose cells fill a quarter of the columns or more is laid out by dropping each cell in
+// its column's slot and walking the columns; a sparser one is sorted by insertion.
 function emit() {
+  const slot = new Int32Array(ncols + 1); // cell index + 1 at each column of the current row
   const rk = new Int32Array(ncols + 1);
   const ix = new Int32Array(ncols + 1);
   let o = end + mem.utf8Write(headerText, end);
   let start = 0;
   for (let r = 0; r < rowEnd.length; r++) {
     const stop = rowEnd[r];
-    // Insertion sort of this row's cells by rank (rows hold few cells).
-    let k = 0;
-    for (let i = start; i < stop; i++) {
-      const rc = nodeRank[cellNode[i]];
-      let j = k++;
-      while (j > 0 && rk[j - 1] > rc) {
-        rk[j] = rk[j - 1];
-        ix[j] = ix[j - 1];
-        j--;
-      }
-      rk[j] = rc;
-      ix[j] = i;
+    if (ncols === 0) {
+      u8[o++] = 10;
+      continue;
     }
-    let prev = 0;
-    for (let i = 0; i < k; i++) {
-      o += rk[i] - prev;
-      prev = rk[i];
-      const c = ix[i];
-      const a = cellA[c];
-      const b = cellB[c];
-      const kind = cellKind[c];
-      if (kind === RAW) {
-        u8.copyWithin(o, a, b);
-        o += b - a;
-      } else if (kind === ESCAPED) {
-        o += mem.utf8Write(decoded[a], o);
-      } else if (kind === TEXT) {
-        o += mem.latin1Write(extra[a], o);
-      } else if (kind === QUOTED || !holds('"', a, b)) {
-        // A string with a comma, or an array without a '"': quoted only when it holds a ','.
-        const q = kind === QUOTED || holds(',', a, b);
-        if (q) u8[o++] = 34;
-        u8.copyWithin(o, a, b);
-        o += b - a;
-        if (q) u8[o++] = 34;
-      } else {
-        u8[o++] = 34;
-        o += mem.latin1Write(text.slice(a, b).replaceAll('"', '""'), o);
-        u8[o++] = 34;
+    if ((stop - start) * 4 >= ncols) {
+      for (let i = start; i < stop; i++) slot[nodeRank[cellNode[i]]] = i + 1;
+      for (let col = 0; col < ncols; col++) {
+        const c = slot[col];
+        if (c !== 0) {
+          slot[col] = 0;
+          o = put(c - 1, o);
+        }
+        o++; // the comma after this column, or the LF's place after the last
       }
+      u8[o - 1] = 10;
+    } else {
+      let k = 0;
+      for (let i = start; i < stop; i++) {
+        const rc = nodeRank[cellNode[i]];
+        let j = k++;
+        while (j > 0 && rk[j - 1] > rc) {
+          rk[j] = rk[j - 1];
+          ix[j] = ix[j - 1];
+          j--;
+        }
+        rk[j] = rc;
+        ix[j] = i;
+      }
+      let prev = 0;
+      for (let i = 0; i < k; i++) {
+        o = put(ix[i], o + rk[i] - prev);
+        prev = rk[i];
+      }
+      o += ncols - 1 - prev;
+      u8[o++] = 10;
     }
-    if (ncols !== 0) o += ncols - 1 - prev;
-    u8[o++] = 10;
     start = stop;
   }
   return o;
