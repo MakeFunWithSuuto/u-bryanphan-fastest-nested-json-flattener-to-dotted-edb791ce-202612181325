@@ -27,90 +27,103 @@ const text = input.latin1Slice(0, end);
 process.noDeprecation = true;
 process.binding('v8').setFlagsFromString('--no-opt');
 
-// A key's node in the trie of paths; kids maps a key as written (escapes and all) to its node.
-// byKey maps the decoded key, so differently escaped spellings of one key share a node.
-function Node(name) {
-  this.name = name; // the dotted column name as UTF-8 bytes
+// The trie of paths. kids maps a key as written (escapes and all) to its child, so a repeated
+// spelling costs one Map lookup; byKey maps the decoded key, so differently escaped spellings of
+// one key share a node. A name is the dotted path as UTF-8 bytes in latin1 text. Columns are
+// keyed by name, so distinct paths of one name share a column ({"a.b":1} and {"a":{"b":1}}).
+function Node(name, id) {
+  this.name = name;
+  this.id = id;
   this.kids = null;
   this.byKey = null;
-  this.col = -1;
+  this.used = false; // names a column though it holds no cell (null or "")
 }
-const root = new Node('');
+const root = new Node('', 0);
+const nodes = [root];
 
 function newSpelling(node, raw) {
-  const key = raw.indexOf('\\') < 0 ? raw : unescape8(raw);
+  const key = raw.indexOf('\\') < 0 ? raw : decodeKey(raw);
   let byKey = node.byKey;
   if (byKey === null) byKey = node.byKey = new Map();
   let child = byKey.get(key);
   if (child === undefined) {
-    child = new Node(node === root ? key : node.name + '.' + key);
+    child = new Node(node === root ? key : node.name + '.' + key, nodes.length);
+    nodes.push(child);
     byKey.set(key, child);
   }
   node.kids.set(raw, child);
   return child;
 }
 
-// Distinct paths can name one column ({"a.b":1} and {"a":{"b":1}}), so columns are keyed by name.
-const colOf = new Map();
-const names = [];
-function columnOf(node) {
-  let c = colOf.get(node.name);
-  if (c === undefined) {
-    c = names.length;
-    names.push(node.name);
-    colOf.set(node.name, c);
-  }
-  return (node.col = c);
+// A code point as UTF-8 bytes in latin1 text.
+function utf8(cp) {
+  const f = String.fromCharCode;
+  if (cp < 0x80) return f(cp);
+  if (cp < 0x800) return f(0xc0 | (cp >> 6), 0x80 | (cp & 63));
+  if (cp < 0x10000) return f(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
+  return f(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 63), 0x80 | ((cp >> 6) & 63), 0x80 | (cp & 63));
 }
 
-// Every row's non-empty cells, rows back to back: its column, a kind and a byte range [a, b).
+const SIMPLE_ESCAPE = { 110: '\n', 116: '\t', 114: '\r', 98: '\b', 102: '\f', 34: '"', 92: '\\', 47: '/' };
+
+// A key's raw body with its escapes decoded, as UTF-8 bytes in latin1 text.
+function decodeKey(raw) {
+  let out = '';
+  let from = 0;
+  for (let i = raw.indexOf('\\'); i >= 0; i = raw.indexOf('\\', from)) {
+    out += raw.slice(from, i);
+    const e = raw.charCodeAt(i + 1);
+    if (e !== 117) {
+      out += SIMPLE_ESCAPE[e];
+      from = i + 2;
+      continue;
+    }
+    const cu = parseInt(raw.slice(i + 2, i + 6), 16);
+    if (cu >= 0xd800 && cu < 0xdc00) {
+      const lo = parseInt(raw.slice(i + 8, i + 12), 16);
+      out += utf8(0x10000 + ((cu - 0xd800) << 10) + (lo - 0xdc00));
+      from = i + 12;
+    } else {
+      out += utf8(cu);
+      from = i + 6;
+    }
+  }
+  return out + raw.slice(from);
+}
+
+// Every row's non-empty cells, rows back to back: its node, a kind and a range [a, b).
 // RAW cells are the input's bytes; QUOTED ones the same in double quotes; ARRAY ones a compact
-// array, quoted at the end; TEXT ones are written from extra[a], CSV text made while reading
-// (b - a is its length). cellBytes bounds what the cells take in the table.
+// array, quoted at the end. TEXT ones are written from extra[a] as latin1, ESCAPED ones from
+// decoded[a] as UTF-8; for both b - a is a bound on the bytes. cellBytes bounds them all.
 const RAW = 0;
 const QUOTED = 1;
 const ARRAY = 2;
 const TEXT = 3;
+const ESCAPED = 4;
 const maxCells = (end >> 2) + 4;
-const cellCol = new Int32Array(maxCells);
+const cellNode = new Int32Array(maxCells);
 const cellKind = new Uint8Array(maxCells);
 const cellA = new Int32Array(maxCells);
 const cellB = new Int32Array(maxCells);
 let nCells = 0;
 let cellBytes = 0;
 const extra = [];
+const escaped = []; // the raw bodies of string values holding escapes, in cell order
 const rowEnd = [];
 
-function cell(col, kind, a, b) {
-  cellCol[nCells] = col;
+function cell(node, kind, a, b) {
+  cellNode[nCells] = node;
   cellKind[nCells] = kind;
   cellA[nCells] = a;
   cellB[nCells++] = b;
   cellBytes += b - a + 2;
 }
 
-function textCell(col, s) {
-  const i = extra.length;
-  extra.push(s);
-  cell(col, TEXT, i, i + s.length);
-}
-
 const NON_ASCII = /[^\x00-\x7f]/;
 const NEEDS_QUOTES = /[",\n\r]/;
 
-// A JSON string body holding escapes -> its UTF-8 bytes as latin1 text.
-function unescape8(raw) {
-  if (NON_ASCII.test(raw)) raw = Buffer.from(raw, 'latin1').toString('utf8');
-  const s = JSON.parse('"' + raw + '"');
-  return NON_ASCII.test(s) ? Buffer.from(s, 'utf8').toString('latin1') : s;
-}
-
 function quoted(s) {
   return '"' + s.replaceAll('"', '""') + '"';
-}
-
-function arrayCsv(s) {
-  return s.indexOf('"') >= 0 ? quoted(s) : s.indexOf(',') >= 0 ? '"' + s + '"' : s;
 }
 
 // Position of the quote closing the string whose body starts at p, past any escaped quotes.
@@ -178,7 +191,7 @@ function scan() {
     for (;;) {
       while ((c = input[p]) <= 32) p++;
       if (c === 34) {
-        // A key, looked up as written; a new spelling is decoded to find its node.
+        // A key, looked up as written.
         let q = text.indexOf('"', p + 1);
         if (nb < q) q = stringEnd(p + 1);
         const raw = text.slice(p + 1, q);
@@ -200,17 +213,16 @@ function scan() {
           node = child;
           continue;
         }
-        const col = child.col >= 0 ? child.col : columnOf(child);
         if (c === 34) {
           let q = text.indexOf('"', p + 1);
           if (nb < q) {
             q = stringEnd(p + 1);
-            const s = unescape8(text.slice(p + 1, q));
-            textCell(col, NEEDS_QUOTES.test(s) ? quoted(s) : s);
+            cell(child.id, ESCAPED, escaped.length, escaped.length + q - p - 1);
+            escaped.push(text.slice(p + 1, q));
           } else if (q > p + 1) {
             const comma = text.indexOf(',', p + 1);
-            cell(col, comma >= 0 && comma < q ? QUOTED : RAW, p + 1, q);
-          }
+            cell(child.id, comma >= 0 && comma < q ? QUOTED : RAW, p + 1, q);
+          } else child.used = true;
           p = q + 1;
           if (nb < p) {
             nb = text.indexOf('\\', p);
@@ -219,11 +231,14 @@ function scan() {
         } else if (c === 91) {
           COMPACT_ARRAY.lastIndex = p;
           if (COMPACT_ARRAY.test(text)) {
-            cell(col, ARRAY, p, COMPACT_ARRAY.lastIndex);
+            cell(child.id, ARRAY, p, COMPACT_ARRAY.lastIndex);
             cellBytes += COMPACT_ARRAY.lastIndex - p; // each '"' may be doubled
             p = COMPACT_ARRAY.lastIndex;
           } else {
-            textCell(col, arrayCsv(arrayText(p)));
+            const s = arrayText(p);
+            const csv = s.indexOf('"') >= 0 ? quoted(s) : s.indexOf(',') >= 0 ? '"' + s + '"' : s;
+            cell(child.id, TEXT, extra.length, extra.length + csv.length);
+            extra.push(csv);
             p = arrayEnd;
           }
           if (nb < p) {
@@ -231,11 +246,12 @@ function scan() {
             if (nb < 0) nb = end;
           }
         } else if (c === 110) {
+          child.used = true;
           p += 4;
         } else {
           const s = p;
           while ((c = input[p]) !== 44 && c !== 125 && c > 32) p++;
-          cell(col, RAW, s, p);
+          cell(child.id, RAW, s, p);
         }
       }
       // After a value or at '}': a ',' leads to the next key, each '}' closes an object.
@@ -258,31 +274,54 @@ function scan() {
 
 scan();
 
-// Header order is JavaScript's default sort of the names as text, so sort their decoded forms.
-const ncols = names.length;
-const order = new Array(ncols);
-for (let i = 0; i < ncols; i++) {
-  const n = names[i];
-  order[i] = NON_ASCII.test(n) ? Buffer.from(n, 'latin1').toString('utf8') : n;
+// Escaped string values are decoded in one JSON.parse: their raw bodies joined into one JSON
+// array, read as UTF-8.
+const decoded = escaped.length === 0 ? [] : JSON.parse(Buffer.from('["' + escaped.join('","') + '"]', 'latin1').utf8Slice());
+
+// Columns: a node used by a cell or a null names one; names as text for the sort.
+const nNodes = nodes.length;
+const nodeUsed = new Uint8Array(nNodes);
+for (let i = 0; i < nCells; i++) nodeUsed[cellNode[i]] = 1;
+const colOf = new Map();
+const names = [];
+const nodeCol = new Int32Array(nNodes);
+for (let i = 1; i < nNodes; i++) {
+  const nd = nodes[i];
+  if (nodeUsed[i] === 1 || nd.used) {
+    const n = NON_ASCII.test(nd.name) ? Buffer.from(nd.name, 'latin1').utf8Slice() : nd.name;
+    let c = colOf.get(n);
+    if (c === undefined) {
+      c = names.length;
+      names.push(n);
+      colOf.set(n, c);
+    }
+    nodeCol[i] = c;
+  }
 }
-const decodedName = order.slice();
-order.sort();
-const byDecoded = new Map();
-for (let i = 0; i < ncols; i++) byDecoded.set(decodedName[i], i);
+
+// Header order is JavaScript's default sort; nodeRank[node] is its column's place in it.
+const ncols = names.length;
+const sorted = names.slice().sort();
 const rank = new Int32Array(ncols);
 const header = new Array(ncols);
 for (let i = 0; i < ncols; i++) {
-  const col = byDecoded.get(order[i]);
-  rank[col] = i;
-  const n = names[col];
-  header[i] = NEEDS_QUOTES.test(n) ? quoted(n) : n;
+  rank[colOf.get(sorted[i])] = i;
+  header[i] = NEEDS_QUOTES.test(sorted[i]) ? quoted(sorted[i]) : sorted[i];
+}
+const nodeRank = new Int32Array(nNodes);
+for (let i = 1; i < nNodes; i++) nodeRank[i] = rank[nodeCol[i]];
+
+// Escaped values as CSV text.
+for (let i = 0; i < escaped.length; i++) {
+  const s = decoded[i];
+  decoded[i] = NEEDS_QUOTES.test(s) ? quoted(s) : s;
 }
 
 // The table is written after the input in one buffer, so input cells move with copyWithin.
-// Room: a row is ncols - 1 commas and an LF besides its cells; a cell grows at most to twice its
-// bytes and two quotes.
+// Room: a row is ncols - 1 commas and an LF besides its cells; the header is at most 3 bytes per
+// UTF-16 unit.
 const headerText = header.join(',') + '\n';
-const tableEnd = end + headerText.length + rowEnd.length * (ncols || 1) + cellBytes;
+const tableEnd = end + 3 * headerText.length + rowEnd.length * (ncols || 1) + cellBytes;
 let mem = input;
 if (tableEnd > mem.length) {
   mem = Buffer.allocUnsafe(tableEnd);
@@ -302,14 +341,14 @@ function holds(c, a, b) {
 function emit() {
   const rk = new Int32Array(ncols + 1);
   const ix = new Int32Array(ncols + 1);
-  let o = end + mem.latin1Write(headerText, end);
+  let o = end + mem.utf8Write(headerText, end);
   let start = 0;
   for (let r = 0; r < rowEnd.length; r++) {
     const stop = rowEnd[r];
     // Insertion sort of this row's cells by rank (rows hold few cells).
     let k = 0;
     for (let i = start; i < stop; i++) {
-      const rc = rank[cellCol[i]];
+      const rc = nodeRank[cellNode[i]];
       let j = k++;
       while (j > 0 && rk[j - 1] > rc) {
         rk[j] = rk[j - 1];
@@ -330,6 +369,8 @@ function emit() {
       if (kind === RAW) {
         u8.copyWithin(o, a, b);
         o += b - a;
+      } else if (kind === ESCAPED) {
+        o += mem.utf8Write(decoded[a], o);
       } else if (kind === TEXT) {
         o += mem.latin1Write(extra[a], o);
       } else if (kind === QUOTED || !holds('"', a, b)) {
@@ -340,7 +381,9 @@ function emit() {
         o += b - a;
         if (q) u8[o++] = 34;
       } else {
-        o += mem.latin1Write(quoted(text.slice(a, b)), o);
+        u8[o++] = 34;
+        o += mem.latin1Write(text.slice(a, b).replaceAll('"', '""'), o);
+        u8[o++] = 34;
       }
     }
     if (ncols !== 0) o += ncols - 1 - prev;
