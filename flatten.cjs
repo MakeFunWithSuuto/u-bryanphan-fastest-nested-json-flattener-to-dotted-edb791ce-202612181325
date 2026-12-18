@@ -394,7 +394,13 @@ function emit() {
         const c = slot[col];
         if (c !== 0) {
           slot[col] = 0;
-          o = put(c - 1, o);
+          if (cellKind[c - 1] === RAW) {
+            // put(), written out for the commonest cell: a number or a plain string.
+            const a = cellA[c - 1];
+            const b = cellB[c - 1];
+            u8.copyWithin(o, a, b);
+            o += b - a;
+          } else o = put(c - 1, o);
         }
         o++; // the comma after this column, or the LF's place after the last
       }
