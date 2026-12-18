@@ -12,9 +12,11 @@ const end = input.length;
 const text = input.latin1Slice(0, end);
 
 // One run is too short for TurboFan to pay back: compiling the loops below took more CPU on its
-// background thread than the optimized code saved. Baseline (Sparkplug) code only, past 64 KiB of
-// input; a smaller one is done before loading the v8 module would pay off.
-if (end > 65536) require('v8').setFlagsFromString('--no-opt');
+// background threads than the optimized code saved, so baseline (Sparkplug) code only. The v8
+// binding sets the flag for a tenth of the CPU that loading the v8 module takes; noDeprecation
+// keeps its deprecation warning off stderr.
+process.noDeprecation = true;
+process.binding('v8').setFlagsFromString('--no-opt');
 
 // A key's node in the trie of paths; kids maps a key as written (escapes and all) to its node.
 // byKey maps the decoded key, so differently escaped spellings of one key share a node.
@@ -103,7 +105,7 @@ function stringEnd(p) {
   for (;;) {
     const q = text.indexOf('"', p);
     let k = q - 1;
-    while (text.charCodeAt(k) === 92) k--;
+    while (input[k] === 92) k--;
     if (((q - 1 - k) & 1) === 0) return q;
     p = q + 1;
   }
@@ -124,7 +126,7 @@ function arrayText(p) {
   let from = p;
   let depth = 0;
   for (;;) {
-    const c = text.charCodeAt(p);
+    const c = input[p];
     if (c === 34) p = stringEnd(p + 1) + 1;
     else if (c === 91) {
       depth++;
@@ -132,18 +134,15 @@ function arrayText(p) {
     } else if (c === 93) {
       p++;
       if (--depth === 0) break;
-    } else if (isSpace(c)) {
+    } else if (c <= 32) {
+      // Outside strings, only JSON whitespace is at or below a space.
       out += text.slice(from, p);
-      while (isSpace(text.charCodeAt(++p)));
+      while (input[++p] <= 32);
       from = p;
     } else p++;
   }
   arrayEnd = p;
   return out + text.slice(from, p);
-}
-
-function isSpace(c) {
-  return c === 32 || c === 10 || c === 13 || c === 9;
 }
 
 function scan() {
@@ -153,7 +152,7 @@ function scan() {
   let p = text.indexOf('[') + 1;
   let c;
   for (;;) {
-    while (isSpace((c = text.charCodeAt(p)))) p++;
+    while ((c = input[p]) <= 32) p++;
     if (c === 93) break;
     if (c === 44) {
       p++;
@@ -164,7 +163,7 @@ function scan() {
     let node = root;
     let sp = 0;
     for (;;) {
-      while (isSpace((c = text.charCodeAt(p)))) p++;
+      while ((c = input[p]) <= 32) p++;
       if (c === 34) {
         // A key, looked up as written; a new spelling is decoded to find its node.
         let q = text.indexOf('"', p + 1);
@@ -179,9 +178,9 @@ function scan() {
         if (kids === null) kids = node.kids = new Map();
         let child = kids.get(raw);
         if (child === undefined) child = newSpelling(node, raw);
-        while (text.charCodeAt(p) !== 58) p++;
+        while (input[p] !== 58) p++;
         p++;
-        while (isSpace((c = text.charCodeAt(p)))) p++;
+        while ((c = input[p]) <= 32) p++;
         if (c === 123) {
           p++;
           stack[sp++] = node;
@@ -221,14 +220,14 @@ function scan() {
           p += 4;
         } else {
           const s = p;
-          while ((c = text.charCodeAt(p)) !== 44 && c !== 125 && !isSpace(c)) p++;
+          while ((c = input[p]) !== 44 && c !== 125 && c > 32) p++;
           cell(col, RAW, s, p);
         }
       }
       // After a value or at '}': a ',' leads to the next key, each '}' closes an object.
       let done = false;
       for (;;) {
-        while (isSpace((c = text.charCodeAt(p)))) p++;
+        while ((c = input[p]) <= 32) p++;
         p++;
         if (c === 44) break;
         if (sp === 0) {
@@ -274,6 +273,9 @@ for (let i = 0; i < extra.length; i++) extraLen += extra[i].length;
 const mem = Buffer.allocUnsafe(end + headerText.length + rowEnd.length * (ncols || 1) + 2 * end + extraLen + 2 * nCells);
 const u8 = new Uint8Array(mem.buffer, mem.byteOffset, mem.length);
 u8.set(input, 0);
+// Every byte of the table that no cell writes is a comma, so the whole room starts as commas and
+// a run of empty cells is a skip.
+u8.fill(44, end);
 
 // Whether the input holds the character c in [a, b).
 function holds(c, a, b) {
@@ -303,11 +305,7 @@ function emit() {
     }
     let prev = 0;
     for (let i = 0; i < k; i++) {
-      const n = rk[i] - prev;
-      if (n > 0) {
-        u8.fill(44, o, o + n);
-        o += n;
-      }
+      o += rk[i] - prev;
       prev = rk[i];
       const c = ix[i];
       const a = cellA[c];
@@ -329,11 +327,7 @@ function emit() {
         o += mem.latin1Write(quoted(text.slice(a, b)), o);
       }
     }
-    const n = ncols === 0 ? 0 : ncols - 1 - prev;
-    if (n > 0) {
-      u8.fill(44, o, o + n);
-      o += n;
-    }
+    if (ncols !== 0) o += ncols - 1 - prev;
     u8[o++] = 10;
     start = stop;
   }
