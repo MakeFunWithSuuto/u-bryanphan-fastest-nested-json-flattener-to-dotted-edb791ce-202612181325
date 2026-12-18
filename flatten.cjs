@@ -221,7 +221,12 @@ function scan() {
             escaped.push(text.slice(p + 1, q));
           } else if (q > p + 1) {
             const comma = text.indexOf(',', p + 1);
-            cell(child.id, comma >= 0 && comma < q ? QUOTED : RAW, p + 1, q);
+            // cell(), written out: this and numbers are most of the cells.
+            cellNode[nCells] = child.id;
+            cellKind[nCells] = comma >= 0 && comma < q ? QUOTED : RAW;
+            cellA[nCells] = p + 1;
+            cellB[nCells++] = q;
+            cellBytes += q - p + 1;
           } else child.used = true;
           p = q + 1;
           if (nb < p) {
@@ -251,7 +256,11 @@ function scan() {
         } else {
           const s = p;
           while ((c = input[p]) !== 44 && c !== 125 && c > 32) p++;
-          cell(child.id, RAW, s, p);
+          cellNode[nCells] = child.id;
+          cellKind[nCells] = RAW;
+          cellA[nCells] = s;
+          cellB[nCells++] = p;
+          cellBytes += p - s + 2;
         }
       }
       // After a value or at '}': a ',' leads to the next key, each '}' closes an object.
